@@ -152,11 +152,11 @@ class Pipeline(unittest.TestCase):
         self.assertGreaterEqual(len(list(self.service.staging.glob('*.ipsw'))),5)
         self.assertTrue(self.service.batch_stop.is_set())
 
-    def test_usb_disconnected_stops_active_reads_without_deleting_partial(self):
+    def test_unavailable_folder_stops_active_reads_without_deleting_partial(self):
         partial = self.service.staging / (self.items[0]['name']+'.partial')
         partial.write_bytes(b'te')
         self.service.disk = {'connected':False}
-        with self.assertRaisesRegex(ValueError,'外接硬碟'):
+        with self.assertRaisesRegex(ValueError,'iTunes 資料夾'):
             self.service.download_allowed()
         self.assertEqual(partial.read_bytes(),b'te')
 

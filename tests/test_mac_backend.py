@@ -92,14 +92,9 @@ class MacBackend(unittest.TestCase):
         m.call({'action': 'prune', 'keep': [], 'covered': ['iPhone16,1']})
         self.assertTrue(path.exists())
 
-    def test_eject_and_mount_are_refused(self):
-        for action in ('eject', 'mount'):
-            with self.assertRaises(ValueError):
-                m.call({'action': action})
-
     def test_notification_shows_banner_once_and_retries_only_mail(self):
         (m.DATA / 'mail.json').write_text(json.dumps({'host': 'smtp.example.com', 'port': 587, 'username': 'a@example.com', 'to': 'b@example.com'}))
-        request = {'action': 'notify', 'kind': 'complete', 'event_id': 'a' * 64, 'details': '已同步至外接硬碟\n\n細節'}
+        request = {'action': 'notify', 'kind': 'complete', 'event_id': 'a' * 64, 'details': '已同步至 iTunes 資料夾\n\n細節'}
         with patch.object(m, 'banner') as banner, patch.object(m, 'send_mail', side_effect=OSError('offline')) as mail:
             with self.assertRaises(ValueError):
                 m.call(request)
@@ -116,11 +111,6 @@ class MacBackend(unittest.TestCase):
             result = m.call({'action': 'notify', 'kind': 'test', 'event_id': 'b' * 64, 'details': '測試'})
         self.assertEqual(result, {'submitted': True, 'mail': False})
         banner.assert_called_once()
-
-    def test_wording_is_adapted_for_the_mac_page(self):
-        self.assertEqual(m.localize('已同步至外接硬碟'), '已同步至iTunes 資料夾')
-        self.assertNotIn('NAS', m.localize('NAS 狀態讀取失敗', page=True))
-        self.assertEqual(m.localize('tokenNASx'), 'tokenNASx')
 
 
 if __name__ == '__main__':

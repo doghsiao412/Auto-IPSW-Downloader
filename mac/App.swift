@@ -25,6 +25,27 @@ struct Device: Identifiable, Hashable {
     var kind: String { id.hasPrefix("iPhone") ? "iPhone" : id.hasPrefix("iPad") ? "iPad" : "Mac" }
 }
 
+/// A one-off download of chosen models, separate from the automatic download.
+struct ManualDownload: Equatable {
+    var status = "none"
+    var message = ""
+    var models: [String] = []
+    var bytes = 0.0
+    var active: Bool { status == "queued" || status == "running" }
+}
+
+/// An iPhone, iPad or Mac plugged in over USB, and the firmware it needs.
+struct Connected: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let model: String?
+    let mode: String
+    var version = ""
+    var bytes = 0.0
+    var ready = false
+    var problem = ""
+}
+
 struct ServiceError: LocalizedError {
     let message: String
     var errorDescription: String? { message }
@@ -78,13 +99,18 @@ final class Model: ObservableObject {
     @Published var types: Set<String> = []
     @Published var models: [String] = []
     @Published var interval = 3.0
+    @Published var cleanup = true
     @Published var cleanupEarly = false
+    @Published var minSpeed = 2.0
     @Published var phase = ""
     @Published var message = ""
     @Published var latest: [String: String] = [:]
     @Published var planCount = 0
     @Published var planBytes = 0.0
     @Published var doneCount = 0
+    @Published var batchTotal = 0
+    @Published var manual = ManualDownload()
+    @Published var connected: [Connected] = []
     @Published var transfers: [Transfer] = []
     @Published var free = 0.0
     @Published var lastCheck: Double?
@@ -93,6 +119,7 @@ final class Model: ObservableObject {
     @Published var notice = ""
     @Published var online = true
     @Published var devices: [Device] = []
+    @Published var devicesError = ""
     @Published var mailReady = FileManager.default.fileExists(atPath: supportFolder.appendingPathComponent("data/mail.json").path)
 
     private var config: [String: Any] = [:]
@@ -162,6 +189,7 @@ final class Model: ObservableObject {
 
     private func becomeReady() {
         stage = .ready
+        Task { await loadDevices() }
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             Task { @MainActor in await self?.refresh() }
@@ -177,6 +205,19 @@ final class Model: ObservableObject {
             failures += 1
             if failures >= 3 { online = false }
         }
+        await refreshConnected()
+    }
+
+    private func refreshConnected() async {
+        guard let value = try? await call("api/connected") else { return }
+        let found = (value["devices"] as? [[String: Any]] ?? []).map { item in
+            let firmware = item["firmware"] as? [String: Any] ?? [:]
+            return Connected(id: item["id"] as? String ?? "", name: item["name"] as? String ?? "", model: item["identifier"] as? String,
+                             mode: item["mode"] as? String ?? "", version: firmware["version"] as? String ?? "",
+                             bytes: (firmware["size"] as? NSNumber)?.doubleValue ?? 0, ready: firmware["ready"] as? Bool ?? false,
+                             problem: firmware["error"] as? String ?? "")
+        }
+        if found != connected { connected = found }
     }
 
     private func apply(_ status: [String: Any]) {
@@ -187,7 +228,9 @@ final class Model: ObservableObject {
             types = Set(value["types"] as? [String] ?? [])
             models = value["models"] as? [String] ?? []
             interval = (value["interval_hours"] as? NSNumber)?.doubleValue ?? 3
+            cleanup = value["cleanup"] as? Bool ?? true
             cleanupEarly = value["cleanup_early"] as? Bool ?? false
+            minSpeed = (value["min_speed_mbps"] as? NSNumber)?.doubleValue ?? 0
         }
         let state = status["state"] as? [String: Any] ?? [:]
         phase = state["phase"] as? String ?? ""
@@ -197,6 +240,11 @@ final class Model: ObservableObject {
         planCount = plan.count
         planBytes = plan.reduce(0) { $0 + (($1["size"] as? NSNumber)?.doubleValue ?? 0) }
         doneCount = phase == "syncing" ? (state["progress"] as? NSNumber)?.intValue ?? 0 : 0
+        batchTotal = phase == "syncing" ? (state["total"] as? NSNumber)?.intValue ?? 0 : 0
+        let once = status["manual"] as? [String: Any] ?? [:]
+        manual = ManualDownload(status: once["status"] as? String ?? "none", message: once["message"] as? String ?? "",
+                                models: once["models"] as? [String] ?? [],
+                                bytes: (once["files"] as? [[String: Any]] ?? []).reduce(0) { $0 + (($1["size"] as? NSNumber)?.doubleValue ?? 0) })
         lastCheck = (state["last_check"] as? NSNumber)?.doubleValue
         nextCheck = (state["next_check"] as? NSNumber)?.doubleValue
         free = ((status["disk"] as? [String: Any])?["free"] as? NSNumber)?.doubleValue ?? 0
@@ -243,11 +291,41 @@ final class Model: ObservableObject {
     }
 
     func loadDevices() async {
-        guard devices.isEmpty, let value = try? await call("api/devices") else { return }
+        guard devices.isEmpty else { return }
+        devicesError = ""
+        let value: [String: Any]
+        do { value = try await call("api/devices") } catch {
+            devicesError = error.localizedDescription
+            return
+        }
         devices = (value["devices"] as? [[String: Any]] ?? []).compactMap {
             guard let id = $0["identifier"] as? String, let name = $0["name"] as? String else { return nil }
             return Device(id: id, name: name)
         }.reversed()
+        if devices.isEmpty { devicesError = "機型清單暫時無法取得" }
+    }
+
+    /// Returns a message when the download could not start.
+    func startManual(_ models: [String]) async -> String? {
+        do { _ = try await call("api/manual", body: ["models": models]) } catch { return error.localizedDescription }
+        notice = ""
+        await refresh()
+        return nil
+    }
+
+    func cancelManual() async {
+        do {
+            _ = try await call("api/manual/cancel", body: [:])
+            notice = ""
+        } catch {
+            notice = error.localizedDescription
+        }
+        await refresh()
+    }
+
+    func names(of models: [String]) -> String {
+        let names = models.prefix(3).map { id in devices.first { $0.id == id }?.name ?? id }.joined(separator: "、")
+        return models.count > 3 ? names + " 等 \(models.count) 個機型" : names
     }
 
     func saveMail(host: String, port: Int, username: String, to: String, password: String) async -> String? {
@@ -369,7 +447,9 @@ struct Tile: View {
 
 struct MainView: View {
     @EnvironmentObject var model: Model
+    @EnvironmentObject var updater: Updater
     @State private var pickingModels = false
+    @State private var pickingOnce = false
     @State private var settingMail = false
     @State private var confirmingRemoval = false
 
@@ -377,6 +457,7 @@ struct MainView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 hero
+                updateBanner
                 if !model.online {
                     Label("暫時連不到背景服務，會自動重試。", systemImage: "wifi.exclamationmark").foregroundStyle(.orange)
                 }
@@ -390,7 +471,8 @@ struct MainView: View {
                     Tile(label: "下載範圍", value: model.planCount > 0 ? "\(model.planCount) 個檔案" : "—", detail: model.planCount > 0 ? gigabytes(model.planBytes) : "尚未查詢")
                     Tile(label: "這台 Mac 可用空間", value: gigabytes(model.free), detail: model.planBytes > model.free ? "空間不夠放全部" : "空間足夠", warning: model.planBytes > model.free)
                 }
-                Card(title: "要下載哪些裝置", symbol: "square.stack.3d.up") { scope }
+                Card(title: "自動下載哪些裝置", symbol: "square.stack.3d.up") { scope }
+                Card(title: "單次下載指定機型", symbol: "iphone.and.arrow.forward") { once }
                 Card(title: "目前進度", symbol: "arrow.down.circle") { progress }
                 Card(title: "設定", symbol: "slider.horizontal.3") { settings }
                 Card(title: "通知", symbol: "bell") { notifications }
@@ -400,15 +482,41 @@ struct MainView: View {
             .animation(.easeInOut(duration: 0.2), value: model.notice)
         }
         .background(LinearGradient(colors: [tone.opacity(0.14), .clear], startPoint: .top, endPoint: .center))
-        .sheet(isPresented: $pickingModels) { ModelPicker(selected: Set(model.models)) }
+        .sheet(isPresented: $pickingModels) { ModelPicker(purpose: .automatic, selected: Set(model.models)) }
+        .sheet(isPresented: $pickingOnce) { ModelPicker(purpose: .once, selected: []) }
         .sheet(isPresented: $settingMail) { MailSetup() }
         .confirmationDialog("確定要移除背景服務嗎？", isPresented: $confirmingRemoval) {
             Button("移除並結束", role: .destructive) { Task { await model.uninstall() } }
         } message: { Text("已下載的韌體、設定與紀錄都會保留。再打開這個 App 就會重新安裝。") }
     }
 
-    var tone: Color { !model.enabled ? .gray : model.phase == "waiting" ? .orange : model.phase == "syncing" ? .blue : .green }
-    var symbol: String { !model.enabled ? "pause.fill" : model.phase == "waiting" ? "exclamationmark" : model.phase == "syncing" ? "arrow.down" : "checkmark" }
+    @ViewBuilder var updateBanner: some View {
+        switch updater.state {
+        case .none: EmptyView()
+        case .available(let release): updateRow("有新版 \(release.version)", "更新後會重新打開 App，進行中的下載會自動接續。", release, "更新")
+        case .failed(let reason, let release): updateRow("更新沒有完成", reason, release, "再試一次")
+        case .working(let text):
+            HStack(spacing: 10) { ProgressView().controlSize(.small); Text(text) }.foregroundStyle(.secondary)
+        }
+    }
+
+    func updateRow(_ title: String, _ detail: String, _ release: Release, _ action: String) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "arrow.up.circle.fill").font(.title2).foregroundStyle(.tint)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).fontWeight(.semibold)
+                Text(detail).font(.callout).foregroundStyle(.secondary)
+            }.fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            Button("更新內容") { NSWorkspace.shared.open(release.page) }
+            Button(action) { Task { await updater.install(release) } }.buttonStyle(.borderedProminent)
+        }
+        .padding(14)
+        .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    var tone: Color { model.manual.active ? .blue : !model.enabled ? .gray : model.phase == "waiting" ? .orange : model.phase == "syncing" ? .blue : .green }
+    var symbol: String { model.manual.active ? "arrow.down" : !model.enabled ? "pause.fill" : model.phase == "waiting" ? "exclamationmark" : model.phase == "syncing" ? "arrow.down" : "checkmark" }
 
     var hero: some View {
         HStack(spacing: 16) {
@@ -417,7 +525,7 @@ struct MainView: View {
                 Image(systemName: symbol).font(.system(size: 22, weight: .bold)).foregroundStyle(.white)
             }
             VStack(alignment: .leading, spacing: 4) {
-                Text(model.enabled ? (phaseNames[model.phase] ?? model.phase) : "已暫停").font(.title2.bold()).foregroundStyle(.white)
+                Text(model.manual.active ? "單次下載中" : model.enabled ? (phaseNames[model.phase] ?? model.phase) : "已暫停").font(.title2.bold()).foregroundStyle(.white)
                 Text(model.message).font(.callout).foregroundStyle(.white.opacity(0.88)).fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 12)
@@ -462,11 +570,72 @@ struct MainView: View {
         }
     }
 
+    func connectedRow(_ device: Connected) -> some View {
+        let downloading = model.manual.active && device.model.map(model.manual.models.contains) == true
+        let mode = ["recovery": "回復模式", "dfu": "DFU 模式"][device.mode]
+        let detail = device.model == nil ? "已連接，但認不出機型，請手動選擇"
+            : !device.problem.isEmpty ? device.problem
+            : device.version.isEmpty ? "正在查詢需要的韌體…"
+            : "需要 \(device.version)（\(gigabytes(device.bytes))）"
+        return HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "cable.connector").foregroundStyle(.tint)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(device.name.isEmpty ? "Apple 裝置" : device.name).fontWeight(.medium)
+                Text([mode, device.model, detail].compactMap { $0 }.joined(separator: " · ")).font(.callout).foregroundStyle(.secondary)
+            }.fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            if device.ready {
+                Label("已備妥", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+            } else if downloading {
+                Text("下載中").foregroundStyle(.secondary)
+            } else if let id = device.model, !device.version.isEmpty {
+                Button("下載") { Task { if let problem = await model.startManual([id]) { model.notice = problem } } }
+            }
+        }
+        .padding(10)
+        .background(Color.accentColor.opacity(0.1), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    var once: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("立刻下載所選機型目前仍可回復的最新韌體。不必開啟自動下載，也不會改變上面的範圍。")
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            ForEach(model.connected) { connectedRow($0) }
+            if ["queued", "running", "done", "failed"].contains(model.manual.status) {
+                HStack(alignment: .top, spacing: 10) {
+                    switch model.manual.status {
+                    case "done": Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                    case "failed": Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    default: ProgressView().controlSize(.small)
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(model.names(of: model.manual.models)).fontWeight(.medium)
+                        Text(model.manual.message + (model.manual.active && model.manual.bytes > 0 ? "（共 \(gigabytes(model.manual.bytes))）" : ""))
+                            .font(.callout).foregroundStyle(.secondary)
+                    }.fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    if model.manual.status == "failed" {
+                        Button("再試一次") { Task { if let problem = await model.startManual(model.manual.models) { model.notice = problem } } }
+                    }
+                    if model.manual.status != "done" {
+                        Button(model.manual.active ? "取消" : "放棄") { Task { await model.cancelManual() } }
+                    }
+                }
+                .padding(10)
+                .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+            HStack {
+                Spacer()
+                Button(model.manual.active ? "再加機型…" : "選擇機型並下載…") { pickingOnce = true }
+            }
+        }
+    }
+
     var progress: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if model.phase == "syncing", model.planCount > 0 {
-                ProgressView(value: Double(model.doneCount), total: Double(model.planCount)) {
-                    Text("已完成 \(model.doneCount) / \(model.planCount) 個檔案").font(.callout.weight(.medium))
+            if model.batchTotal > 0 {
+                ProgressView(value: Double(min(model.doneCount, model.batchTotal)), total: Double(model.batchTotal)) {
+                    Text("已完成 \(model.doneCount) / \(model.batchTotal) 個檔案").font(.callout.weight(.medium))
                 }
             }
             if model.transfers.isEmpty {
@@ -518,12 +687,34 @@ struct MainView: View {
             Divider()
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("偵測到新版時，先刪除舊版再下載")
-                    Text("省空間。只會刪除這個 App 自己放進去的舊版檔案。").font(.caption).foregroundStyle(.secondary)
+                    Text("每個檔案的期望下載速度")
+                    Text("低於這個速度持續 2 分鐘，會自動重新連線並續傳。").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Toggle("", isOn: Binding(get: { model.cleanupEarly }, set: { value in Task { await model.save(["cleanup_early": value, "cleanup": true]) } }))
+                Picker("", selection: Binding(get: { model.minSpeed }, set: { value in Task { await model.save(["min_speed_mbps": value]) } })) {
+                    Text("關閉").tag(0.0)
+                    ForEach([0.5, 1, 2, 5, 10], id: \.self) { speed in Text("\(speed, specifier: "%g") MB/s").tag(speed) }
+                    if ![0, 0.5, 1, 2, 5, 10].contains(model.minSpeed) { Text("\(model.minSpeed, specifier: "%g") MB/s").tag(model.minSpeed) }
+                }.labelsHidden().fixedSize()
+            }
+            Divider()
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("新版下載完成後，自動刪除舊版")
+                    Text("只會刪除這個 App 自己放進去的舊版檔案。").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Toggle("", isOn: Binding(get: { model.cleanup }, set: { value in Task { await model.save(["cleanup": value, "cleanup_early": value && model.cleanupEarly]) } }))
                     .toggleStyle(.switch).labelsHidden()
+            }
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("偵測到新版時，先刪除舊版再下載")
+                    Text("省空間，但下載完成前這些機型不會有韌體。").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Toggle("", isOn: Binding(get: { model.cleanupEarly }, set: { value in Task { await model.save(["cleanup_early": value]) } }))
+                    .toggleStyle(.switch).labelsHidden().disabled(!model.cleanup)
             }
         }
     }
@@ -548,7 +739,7 @@ struct MainView: View {
             Button { NSWorkspace.shared.open(firmwareFolder) } label: { Label("打開韌體資料夾", systemImage: "folder") }
                 .controlSize(.large).buttonStyle(.borderedProminent)
             Menu("更多") {
-                Button("進階設定（網頁）") { NSWorkspace.shared.open(serviceURL) }
+                Button("檢查更新…") { Task { model.notice = await updater.check() } }
                 Button("移除背景服務…") { confirmingRemoval = true }
             }.controlSize(.large).fixedSize()
             Spacer()
@@ -558,42 +749,88 @@ struct MainView: View {
 }
 
 struct ModelPicker: View {
+    enum Purpose { case automatic, once }
+
     @EnvironmentObject var model: Model
     @Environment(\.dismiss) var dismiss
+    let purpose: Purpose
     @State var selected: Set<String>
     @State private var search = ""
+    @State private var kind = "iPhone"
+    @State private var error = ""
+    @State private var working = false
+    private let onceLimit = 50  // same limit as the service
 
     var shown: [Device] {
-        model.devices.filter { model.types.contains($0.kind) && (search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) || $0.id.localizedCaseInsensitiveContains(search)) }
+        model.devices.filter {
+            (purpose == .once ? $0.kind == kind : model.types.contains($0.kind))
+                && (search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) || $0.id.localizedCaseInsensitiveContains(search))
+        }
+    }
+
+    var summary: String {
+        if purpose == .automatic { return selected.isEmpty ? "全部機型" : "已選 \(selected.count) 個" }
+        return selected.count > onceLimit ? "一次最多 \(onceLimit) 個" : "已選 \(selected.count) 個"
+    }
+
+    // Without the device list a save would wrongly clear the selection, which means "all models".
+    var blocked: Bool {
+        model.devices.isEmpty || working || (purpose == .once && (selected.isEmpty || selected.count > onceLimit))
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("選擇機型").font(.title3.bold())
-            Text("都不勾＝下載所選裝置的全部機型。").foregroundStyle(.secondary)
-            TextField("搜尋，例如 iPhone 16", text: $search).textFieldStyle(.roundedBorder)
+            Text(purpose == .once ? "單次下載指定機型" : "選擇機型").font(.title3.bold())
+            Text(purpose == .once ? "勾選要下載的機型，可跨裝置類別複選。" : "都不勾＝下載所選裝置的全部機型。").foregroundStyle(.secondary)
+            if purpose == .once {
+                Picker("裝置類別", selection: $kind) {
+                    ForEach(["iPhone", "iPad", "Mac"], id: \.self) { Text($0).tag($0) }
+                }.pickerStyle(.segmented).labelsHidden()
+            }
+            TextField("搜尋，例如 \(purpose == .once && kind != "iPhone" ? kind : "iPhone 16")", text: $search).textFieldStyle(.roundedBorder)
             List(shown) { device in
                 Toggle(isOn: Binding(get: { selected.contains(device.id) }, set: { value in
                     if value { selected.insert(device.id) } else { selected.remove(device.id) }
                 })) {
                     HStack { Text(device.name); Spacer(); Text(device.id).foregroundStyle(.secondary).font(.caption) }
                 }
-            }.overlay { if model.devices.isEmpty { ProgressView() } }
+            }.overlay {
+                if !model.devicesError.isEmpty {
+                    VStack(spacing: 10) {
+                        Text(model.devicesError).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                        Button("重新載入") { Task { await model.loadDevices() } }
+                    }.padding()
+                } else if model.devices.isEmpty {
+                    ProgressView()
+                } else if shown.isEmpty {
+                    Text("找不到符合的機型").foregroundStyle(.secondary)
+                }
+            }
+            if !error.isEmpty { Text(error).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
             HStack {
-                Button("全部取消勾選") { selected = [] }
+                Button("全部取消勾選") { selected = [] }.disabled(selected.isEmpty)
                 Spacer()
-                Text(selected.isEmpty ? "全部機型" : "已選 \(selected.count) 個").foregroundStyle(.secondary)
+                Text(summary).foregroundStyle(.secondary)
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("儲存") {
-                    Task {
-                        await model.save(["models": model.devices.map(\.id).filter(selected.contains)])
-                        dismiss()
-                    }
-                }.keyboardShortcut(.defaultAction)
+                Button(purpose == .once ? "開始下載" : "儲存") { confirm() }.keyboardShortcut(.defaultAction).disabled(blocked)
             }
         }
-        .padding(20).frame(width: 480, height: 560)
+        .padding(20).frame(width: 500, height: 580)
         .task { await model.loadDevices() }
+    }
+
+    func confirm() {
+        let models = model.devices.map(\.id).filter(selected.contains)
+        working = true
+        Task {
+            if purpose == .once {
+                error = await model.startManual(models) ?? ""
+            } else {
+                await model.save(["models": models])
+            }
+            working = false
+            if error.isEmpty { dismiss() }
+        }
     }
 }
 
@@ -652,10 +889,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct AutoIPSWDownloaderApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     @StateObject private var model = Model()
+    @StateObject private var updater = Updater()
 
     var body: some Scene {
         Window("Auto IPSW Downloader", id: "main") {
-            ContentView().environmentObject(model)
+            ContentView().environmentObject(model).environmentObject(updater).task { updater.start() }
         }
         .windowResizability(.contentMinSize)
         .defaultSize(width: 600, height: 820)

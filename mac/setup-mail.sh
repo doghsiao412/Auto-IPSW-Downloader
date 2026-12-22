@@ -19,4 +19,4 @@ import json, os, sys
 json.dump({'host': os.environ['HOST'], 'port': int(os.environ['PORT']),
            'username': os.environ['USERNAME'], 'to': os.environ['TO']}, open(sys.argv[1], 'w'), ensure_ascii=False)
 PY
-echo "設定完成。請到網頁「通知與紀錄」按「寄送測試通知」確認收得到信。"
+echo "設定完成。請在 App 的「通知」按「寄送測試通知」確認收得到信。"

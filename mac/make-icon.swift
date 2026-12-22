@@ -27,7 +27,7 @@ let glow = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [CGCol
 context.drawRadialGradient(glow, startCenter: CGPoint(x: 360, y: 900), startRadius: 0, endCenter: CGPoint(x: 360, y: 900), endRadius: 620, options: [])
 context.restoreGState()
 
-// Download arrow into a tray, the same mark as the web page.
+// Download arrow into a tray.
 context.setStrokeColor(CGColor(gray: 1, alpha: 1))
 context.setLineWidth(64)
 context.setLineCap(.round)

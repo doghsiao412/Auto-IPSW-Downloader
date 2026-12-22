@@ -1,12 +1,13 @@
 """macOS storage backend: verified firmware moves into the iTunes/Finder firmware folders.
 
-Replaces the NAS exporter. Same request/response shape as server.export_call, but runs in-process.
+The service calls it through one request/response function, call().
 """
 from email.message import EmailMessage
 import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import shutil
 import smtplib
@@ -22,19 +23,7 @@ FIELDS = ('sha1', 'sha256', 'size', 'devices', 'version', 'build', 'label')
 TITLES = {'new': 'Auto IPSW Downloader：偵測到新版本',
           'complete': 'Auto IPSW Downloader：全部 IPSW 已存入 iTunes 資料夾',
           'test': 'Auto IPSW Downloader：通知測試'}
-# The web UI and messages are shared with the NAS edition; wording is adapted when served.
-WORDING = (('外接硬碟', 'iTunes 資料夾'),)
-PAGE_WORDING = (('NAS 韌體管理', 'Mac 韌體管理'), ('Tailscale 內部服務', '本機服務'), ('最近提交 DSM', '最近送出'),
-                ('已排入 DSM 測試通知，請稍後查看收件信箱', '已排入測試通知，稍後會跳出系統通知並寄信'),
-                ('沿用 DSM 的寄件與收件設定。', '會跳出 Mac 系統通知，並依寄信設定寄出郵件。'),
-                ('電子郵件', '系統通知與郵件'), ("'已連接'", "'可使用'"), ('NAS', 'Mac'))
 lock = threading.RLock()
-
-
-def localize(text, page=False):
-    for old, new in WORDING + (PAGE_WORDING if page else ()):
-        text = text.replace(old, new)
-    return text
 
 
 def valid_name(name):
@@ -158,6 +147,41 @@ def prune(request):
     return {'removed': removed}
 
 
+def ready(name, size, label):
+    """Whether this firmware is already stored and verified. Never hashes, so it is cheap to poll."""
+    with lock:
+        path = folder({'label': label}) / name
+        return (load().get(name, {}).get('verified') is True and path.is_file()
+                and not path.is_symlink() and path.stat().st_size == size)
+
+
+def usb_devices():
+    """iPhones, iPads and Macs in recovery or DFU mode on USB. Serial numbers never leave this function."""
+    output = subprocess.run(['/usr/sbin/ioreg', '-a', '-r', '-c', 'IOUSBHostDevice', '-l', '-d', '1'],
+                            capture_output=True, timeout=10).stdout
+    found = []
+    for entry in plistlib.loads(output) if output.strip() else []:
+        if entry.get('idVendor') != 0x05ac:
+            continue
+        product = str(entry.get('USB Product Name') or entry.get('kUSBProductString') or '')
+        serial = str(entry.get('USB Serial Number') or entry.get('kUSBSerialNumberString') or '')
+        item = {'id': str(entry.get('locationID', len(found))), 'product': product}
+        chip, board = (re.search(r'\b%s:([0-9A-Fa-f]+)' % key, serial) for key in ('CPID', 'BDID'))
+        if chip and board:
+            # Recovery and DFU report the chip and board instead of a model.
+            item.update(mode='dfu' if entry.get('idProduct') == 0x1227 else 'recovery',
+                        cpid=int(chip[1], 16), bdid=int(board[1], 16))
+        elif product in ('iPhone', 'iPad'):
+            # A started device carries its model in the USB device version: 0x1701 is iPhone17,1.
+            version = '%04x' % entry.get('bcdDevice', 0)
+            item.update(mode='normal', identifier='%s%d,%d' % (product, int(version[:-2]), int(version[-2:]))
+                        if version.isdigit() else None)
+        else:
+            continue
+        found.append(item)
+    return found
+
+
 def banner(title, text):
     script = 'on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run'
     subprocess.run(['/usr/bin/osascript', '-e', script, title, text], capture_output=True, timeout=20)
@@ -206,7 +230,6 @@ def notify(request):
     if (kind not in TITLES or not isinstance(event_id, str) or not re.fullmatch(r'[0-9a-f]{64}', event_id)
             or not isinstance(details, str) or len(details) > 8000 or '\0' in details):
         raise ValueError('通知格式錯誤')
-    details = localize(details)
     ledger = DATA / 'notified.json'
     done = json.loads(ledger.read_text()) if ledger.exists() else {}
     state = done.setdefault(event_id, {})
@@ -231,8 +254,6 @@ ACTIONS = {'status': status, 'has': has, 'export': export, 'prune': prune, 'noti
 
 def call(request):
     action = request.get('action')
-    if action in ('eject', 'mount'):
-        raise ValueError('Mac 版直接存入內建磁碟，不需要退出或掛載')
     if action not in ACTIONS:
         raise ValueError('未知操作')
     try:

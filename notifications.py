@@ -1,4 +1,4 @@
-"""Persistent event outbox. DSM owns all mail settings and credentials."""
+"""Persistent event outbox. mac_backend shows the banner and sends the mail."""
 import copy
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -74,12 +74,12 @@ class Notifications:
                     baseline[system] = item
             if changed:
                 text = '\n'.join('%s %s（Build %s）' % (k, v['version'], v['build']) for k, v in changed.items())
-                text += '\n\n' + ('服務會依目前設定同步所選範圍。' if connected else '外接硬碟未連接，等待硬碟接回後下載。')
+                text += '\n\n' + ('服務會依目前設定同步所選範圍。' if connected else 'iTunes 資料夾目前無法使用，恢復後會繼續下載。')
                 self.queue('new', {k: (v['version'], v['build']) for k, v in changed.items()}, text)
             # Baseline and outbox are committed together; current versions are silent on first run.
             self.save()
 
-    def completed(self, plan, added=None):
+    def completed(self, plan, added=None, once=None):
         if not plan:
             return
         added = set(added or [])
@@ -88,25 +88,27 @@ class Notifications:
         if new:
             summary = ('本次新增 %d 個檔案（%.2f GB）：\n' % (len(new), sum(x['size'] for x in new) / 1e9) +
                        '\n'.join('・' + x['name'] for x in sorted(new, key=lambda x: x['name'])) +
-                       '\n\n其餘 %d 個檔案原本已在外接硬碟，沒有重新下載。' % (len(plan) - len(new)))
+                       '\n\n其餘 %d 個檔案原本已在 iTunes 資料夾，沒有重新下載。' % (len(plan) - len(new)))
         else:
-            summary = '本次沒有新增檔案，所有最新版原本已在外接硬碟。'
-        details = ('所選最新版 IPSW 已全部存入外接硬碟並通過驗證，這批內部韌體暫存已清除。\n\n' + summary +
-                   '\n\n外接硬碟目前的最新版：\n' + '\n'.join(versions) +
-                   '\n共 %d 個檔案，%.2f GB\n外接硬碟目錄：IPSW-Auto' %
+            summary = '本次沒有新增檔案，所有最新版原本已在 iTunes 資料夾。'
+        details = ('所選最新版 IPSW 已全部存入 iTunes 資料夾並通過驗證，這批韌體暫存已清除。\n\n' + summary +
+                   '\n\niTunes 資料夾目前的最新版：\n' + '\n'.join(versions) +
+                   '\n共 %d 個檔案，%.2f GB' %
                    (len(plan), sum(x['size'] for x in plan) / 1e9))
         with self.lock:
-            self.queue('complete', sorted((x['url'], x['sha1']) for x in plan), details)
+            # The same automatic plan notifies once; every one-off download passes its own mark.
+            files = sorted((x['url'], x['sha1']) for x in plan)
+            self.queue('complete', [once, files] if once else files, details)
             self.save()
 
     def test(self):
         with self.lock:
-            self.queue('test', secrets.token_hex(16), 'Auto IPSW Downloader 原生通知測試。\n後續會通知：偵測到新版本，以及全部所選 IPSW 已同步至外接硬碟。')
+            self.queue('test', secrets.token_hex(16), 'Auto IPSW Downloader 通知測試。\n後續會通知：偵測到新版本，以及全部所選 IPSW 已同步至 iTunes 資料夾。')
             self.save()
 
     def status(self):
         with self.lock:
-            return {'channel': 'DSM', 'pending': sum(e['status'] == 'pending' for e in self.state['events'].values()),
+            return {'pending': sum(e['status'] == 'pending' for e in self.state['events'].values()),
                     'last_submitted': self.state['last_submitted'], 'last_error': self.state['last_error']}
 
     def error(self):
@@ -126,7 +128,7 @@ class Notifications:
                          'details': event['details'] + '\n\n事件時間：' + stamp})
             error = ''
         except Exception:
-            error = 'DSM 通知提交失敗，稍後自動重試；韌體下載繼續'
+            error = '通知送出失敗，稍後自動重試；韌體下載繼續'
         with self.lock:
             target = self.state['events'][key]
             target['attempts'] += 1
